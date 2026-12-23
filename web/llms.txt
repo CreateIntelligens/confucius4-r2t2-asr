@@ -1,8 +1,8 @@
-# Confucius4-R2T2 ASR Service (333-R2T2-ASR)
+# Confucius4-R2T2 ASR Service (R2T2-ASR)
 
 > Production-grade, low-latency Streaming Automatic Speech Recognition (ASR) service powered by NetEase Youdao Confucius4-R2T2 (Qwen3-ASR-1.7B) and FireRedVAD.
 > Built on Longest Stable Prefix (LSP) decoding for append-only, non-flickering, hallucination-resistant real-time transcription.
-> Powered by [david888.com](https://david888.com).
+> Powered by [創造智能](https://www.aicreate360.com).
 > Public Base URL: `https://asr.5gao.ai` (Alternative: `https://147.5gao.ai`)
 > WebSocket Endpoint: `wss://asr.5gao.ai/asr_stream_api_v1`
 
@@ -227,7 +227,7 @@ async def stream_audio_file(pcm_file_path: str):
             "sample_rate": 16000,
             "language": "auto",
             "output_script": "traditional",
-            "system_prompt": "david888 Confucius4 R2T2"
+            "system_prompt": "Confucius4 R2T2"
         }
         await ws.send(json.dumps(handshake))
 
@@ -283,6 +283,6 @@ if __name__ == "__main__":
 
 ## Contact & Support
 
-- **Provider**: [david888.com](https://david888.com)
+- **Provider**: [創造智能](https://www.aicreate360.com)
 - **Web Portal**: [https://asr.5gao.ai/](https://asr.5gao.ai/)
 - **Documentation**: [https://asr.5gao.ai/llms.txt](https://asr.5gao.ai/llms.txt)
