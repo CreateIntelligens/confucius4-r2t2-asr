@@ -5,6 +5,65 @@ Versions are categorized by date (`YYYY-MM-DD`).
 
 ---
 
+## [dev 分支，尚未併入 main]
+
+### Added
+- **Transformers 後端也能串流**：`app/r2t2/r2t2_asr.py` 的串流解碼不再限定 vLLM，aarch64 / 顯存吃緊的主機（如 NVIDIA GB10）可直接串流。
+- **llama.cpp 後端與自動選擇**（`app/llama_backend.py`）：聲學編碼器留在 PyTorch、逐字生成交給 llama.cpp，不需要 vLLM。`ASR_BACKEND=auto` 依序嘗試 `vllm` → `llama` → `transformers`。Docker 映像在 build 時從原始碼編譯 llama.cpp，x86_64 與 aarch64 共用同一份 `Dockerfile`。
+- **`app/main.py` 提供 `WS /asr_stream_api_v1`**：與 `server.py` 相同的有道協議（JSON header、PCM、`YOUDAO_ONETIME_ASR_STREAM_EOS`），支援 VAD 斷句、熱詞（`system_prompt`）、`smooth`。
+- **句末 `final_text`**：每句結束（`reset: true`）時整句重新辨識一次，修正串流邊聽邊出字造成的句首雜字與誤判；header 可用 `final_pass: false` 關閉。
+- **`/healthz` 回報推論狀態**：`inference`（排隊數、目前推論已跑多久、上次成功距今多久）、`active_streams`、`vad_loaded`；推論卡住超過 `STALL_SECONDS` 時 `status` 變為 `stalled`。`server.py` 的 `/health` 同步加入，卡住時回 503。
+- 環境變數 `VAD_DIR`、`STREAM_DEFAULT_LANGUAGE`、`STREAM_SECRET_KEYS`、`STALL_SECONDS`。
+- `tests/`（pytest）：語言對應、排隊鎖、串流 session、滑動視窗裁切，以及兩套服務、README、網頁之間的協議一致性檢查。
+- `deploy/systemd/confucius-r2t2.user.service`：GB10 上以 systemd user unit 執行 `app/main.py` 的設定。
+
+- **`app/main.py` 支援繁體輸出與停止上傳辨識**：`output_script`（串流 header 與兩個上傳端點）、`POST /transcribe/cancel` 與 `start` 事件的 `job_id`，與 `server.py` 相同。串流的繁體轉換以整句累積文字進行，被拆在兩則訊息裡的詞仍會轉成台灣慣用語；`final_text` 以整句轉換。
+
+### Changed
+- **transformers 4.57.6 → 5.10.1**：4.x 線的 CVE-2026-4372、1839、5241、9856、80047 只在 5.x 修好。內嵌的 Qwen3-ASR（`app/qwen_asr/core/transformers_backend/`）照 transformers 5 的介面改寫：
+  - `check_model_inputs` 改成 `merge_with_config_defaults` 加 `capture_outputs`
+  - config 先設屬性再呼叫 `super().__init__()`
+  - rope 參數改讀 `rope_parameters`，`default` 型自己算 inv_freq
+  - `_tied_weights_keys` 改成 dict，Thinker config 跟著 text config 共用 lm_head
+  - 拿掉 `cache_position`，改用快取長度與 `is_first_iteration`
+  - 在 `_init_weights` 重算音訊編碼器的正弦位置編碼。transformers 5 先在 meta device 建模型，沒重算的話這個 buffer 是錯的值，llama 與 Transformers 後端都只會輸出亂碼
+
+  驗證：pytest 108 passed；VH-402 混語 200 個音檔，llama 後端與 Transformers 後端的輸出都和 4.57.6 逐字相同。
+- **`server.py` 改採 main 的推論排程器**（單一工作執行緒加雙佇列），不再維護 dev 自己的排隊鎖版本；只保留兩處差異：`zhen` 對應成 Chinese、建立串流狀態也交給工作執行緒。
+- **`app/main.py` 串流優先於上傳音檔**：有人在講話時，上傳最多每 `UPLOAD_MIN_INTERVAL_SECONDS`（預設 5 秒）跑一段，沒人講話時不受限制。按次數輪流（main 的每 6 步讓一段）在這裡不夠：上傳的一段是 30 秒音訊一次算完，實測三路串流仍會晚 1.5–5.5 秒。`/healthz` 的 `inference` 多了 `waiting_live`、`waiting_batch`。
+- **`app/main.py` 同時串流數上限** `MAX_CONCURRENT_STREAMS`（預設 12），超過時回錯誤訊息並以 1013 關閉，與 `server.py` 相同。
+- **`.env` 移出版控**，改提供 `.env.example`（列出 `compose.yaml` 會讀的全部變數，含對外埠 `PUBLIC_PORT`）。每台機器自己的路徑與埠留在本機的 `.env`。
+- **所有模型呼叫共用一個排隊鎖並在執行緒中執行**（`app/main.py` 與 `server.py`）：多路串流與批次請求輪流推論，不再阻塞事件迴圈。
+- **每條連線獨立的 VAD 狀態**：只共用模型權重。有 VAD 時偵測到語音才開始解碼，靜音不佔 GPU。
+- **推論落後時自動併塊**：一步最多處理 1.28 秒音訊；滑動視窗改以實際樣本數裁切，分塊大小可變。
+- **串流預設語言由自動判斷改為 Chinese**：`zhen`（中英混講）對應成 Chinese，夾雜的英文照實輸出；要自動判斷須明確送 `auto`。網頁語言選單同步調整。
+- `/transcribe`、`/transcribe/stream`、`/ws/stream` 接受相同的語言代碼（`zhen`、`zh`、`en`…），不支援的語言回 400 而非 500。
+- `/transcribe` 的 `text` 去除模型輸出的 `|` 標記。
+- **`app/main.py` 跟上新版網頁**：提供 `/assets`、`POST /transcribe/stream` 改為與 `server.py` 相同的逐段事件（`start`／`segment`／`done`），`/transcribe` 同樣每 30 秒分段並補上 `duration_sec`、`cost_ms` 欄位。原本的 token 增量 SSE 已移除。
+- `server.py` 的 `/transcribe`、`/transcribe/stream` 每一步解碼都經過排隊鎖。
+- **上傳音檔改用 soundfile + soxr 解碼**（`app/audio_io.py`）：輸出與 `librosa.load` 相同，但省掉它每個行程第一次呼叫的初始化（GB10 約 6 秒、A4000 主機約 27 秒），服務重啟後的第一個上傳不再卡住。
+- 網頁在句末採用 `final_text` 歸檔。
+- **Docker 映像改為 `builder` → `runner` 兩階段、以 `nvidia/cuda:13.0.3-cudnn-runtime` 為底**：原本的 `pytorch/pytorch` 基底只有 amd64，在 aarch64 的 GB10 上無法使用。相依套件改由 `requirements.txt` 加本機 `wheels/` 安裝，不含 vLLM；GPU 改用 CDI 掛載；模型改掛宿主目錄（`MODEL_HOST_DIR`、`VAD_HOST_DIR`）；容器以宿主帳號執行。
+
+### Fixed
+- **llama.cpp 原生擴充在多路並行時讀到損毀的 embedding**（`native_ext.cpp`）：放掉 GIL 之後才讀取 numpy 陣列，其他 Python 執行緒活動時會出現 `cannot create std::vector larger than max_size()` 或 segfault。
+- **高負載併塊時可能吞掉一整句**：VAD 改為永遠逐塊執行，只合併解碼。
+- **llama.cpp 後端遇到被拆成多個 token 的字（如「絞」）時整條串流被關閉**：生成長度剛好切在字的中間時，原生擴充把不完整的 UTF-8 轉成字串會直接出錯。改為寬鬆轉換，與其他後端一致。
+- **串流推論出錯時用戶端分不出是錯誤還是正常結束**：現在先送 `status: "error"` 訊息，再以關閉碼 1011 結束。
+- **`server.py` 的 `POST /transcribe` 同時請求會讓服務卡死**：多個執行緒同時呼叫同一個 vLLM 引擎。現在與串流共用排隊鎖，且每一步解碼之間會讓出鎖，長音檔不會讓串流停擺。
+- **README 與範例腳本的串流結束字串寫錯**（寫成小寫的 `youdao_onetime_asr_eos_string`，伺服器不認得）。
+- **`server.py` 同時多路串流互相卡住**：推論原本直接在事件迴圈上同步執行，且多條連線共用同一個 VAD 實例，導致多數句子等不到 `reset`。
+- **自動語言模式串流停在第一個字**：模型回 `language None` 時語言標籤沒有帶回前綴，每一步都把 token 額度花在重寫標籤上。
+- **串流不指定語言時漂到其他語言**（帶口音的華語被轉成葡萄牙文）。
+- `/ws/stream` 結束時未送出 close frame。
+
+### Known gaps
+- 已實測的組合：GB10（aarch64）的 Docker 映像（llama.cpp、Transformers）；RTX A4000（x86_64）的 Docker 映像（llama.cpp、Transformers）以及直接執行的 `server.py` 與 `app/main.py` 搭 vLLM 0.14。正式的 vLLM 主機（RTX 4000 Ada）尚未部署這一版。
+- vLLM 0.14 在 GB10 上無法啟動（CUDA 12 版本，且編譯工具不支援該晶片）；在 A4000 上需要 `gpu_memory_utilization` 約 0.50（約 6.2 GB），實測沒有比 Transformers 快。
+- `server.py` 沒有 `final_text`。
+
+---
+
 ## [2026-10-02]
 
 ### Added
@@ -51,8 +110,6 @@ Versions are categorized by date (`YYYY-MM-DD`).
 ### Changed
 - **前端工作台視覺淨化**：
   - 移除標頭中冗贅之文字（「語音工作台 / 語音工作區...」），提升整體版面質感與工藝標準（Craft Floor）。
-
----
 
 ## [2026-10-01]
 
